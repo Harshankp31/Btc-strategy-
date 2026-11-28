@@ -162,4 +162,5 @@ if st.button("Run Backtest", type="primary"):
 
                 for k in range(1, int(lookback) + 1):
                     idx = i - k
-                    if
+                    if idx < 52:
+                        break
