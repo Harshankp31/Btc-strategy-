@@ -1,3 +1,4 @@
 streamlit
-ccxt
+requests
 pandas
+plotly
