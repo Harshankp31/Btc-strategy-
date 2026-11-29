@@ -112,4 +112,4 @@ def run_sim(df, lb, tol, max_sl_cnt, start_bal, q_size):
           pts_val = 0.5 * TP1_PTS + 0.5 * TP2_PTS
           pnl_usd = pts_val * q_size
           bal += pnl_usd
-          logs.append({"
+          logs.append({"}
