@@ -1,252 +1,477 @@
-from datetime import datetime, timezone
-import numpy as np, pandas as pd, requests, streamlit as st
+from datetime import datetime, timedelta, timezone
+import pandas as pd
+import requests
+import streamlit as st
 
-st.set_page_config(page_title="ETH Live Paper Trading", layout="wide")
-st.title("ETHUSDT — Live Paper Trading (30m Trend + 3m Entry)")
+st.set_page_config(page_title="ETH Backtest — Fees & Slippage", layout="wide")
+st.title("ETHUSDT / ETHUSD — 15m FVG & 0.5 Fib + 3m Pattern (1:2.5 + Fees & Slippage)")
 
-EMA_LEN = 21
-SL_PTS, TP1_PTS, TP2_PTS = 20.0, 40.0, 60.0
-MAX_TP, MAX_TR = 120.0, 6
+TARGET_RR = 2.5
 
-lookback = st.slider("3m Lookback Candles", 1, 5, 3)
-ema_tol = st.slider("Max Dist from 3m 21 EMA (pts)", 5, 35, 25, step=5)
-max_sl_day = st.slider("Max Full SL Trades Per Day", 1, 5, 3, step=1)
-cap_start = st.number_input("Virtual Capital (USD)", min_value=100.0, value=10000.0, step=500.0)
-qty_eth = st.number_input("Paper Position Size (ETH)", min_value=0.01, value=0.5, step=0.1)
-auto_ref = st.checkbox("Auto-refresh every 30s (Live Monitor)", value=True)
-run_btn = st.button("Refresh / Execute Live Paper Trade", type="primary")
+years_opt = st.selectbox("Target History (Years)", [1, 2, 3, 5], index=3)
+chunk_days = st.slider("Fetch Chunk Size (Days)", 7, 30, 15, step=1)
+m15_fvg_win = st.slider("15m FVG / Swing Lookback", 6, 50, 25, step=1)
+zone_buf_pct = st.slider("0.5 Fib Zone Buffer (%)", 0.10, 3.00, 1.00, step=0.05)
 
+col_f1, col_f2, col_f3, col_f4, col_f5 = st.columns(5)
+fee_pct_side = col_f1.number_input("Fee % (Per Side)", min_value=0.0, max_value=1.0, value=0.05, step=0.01, format="%.3f")
+slip_pts_side = col_f2.number_input("Slippage (pts / side)", min_value=0.0, max_value=50.0, value=0.5, step=0.1, format="%.2f")
+min_sl = col_f3.number_input("Min SL (pts)", min_value=1.0, value=15.0, step=2.0)
+max_sl = col_f4.number_input("Max SL Cap (pts)", min_value=20.0, value=400.0, step=10.0)
+daily_sl_limit = col_f5.number_input("Daily SL Limit", min_value=1, max_value=50, value=4, step=1)
 
-def build_3m_from_prices(ts_arr, px_arr):
-  s = pd.Series(px_arr, index=pd.to_datetime(ts_arr, unit="s", utc=True)).sort_index()
-  s = s[~s.index.duplicated(keep="last")]
-  ohlc = s.resample("3min").ohlc().dropna()
-  if len(ohlc) < 60:
-    return None
-  df = pd.DataFrame({
-      "dt": ohlc.index.tz_localize(None),
-      "o": ohlc["open"].astype(float).values,
-      "h": ohlc["high"].astype(float).values,
-      "l": ohlc["low"].astype(float).values,
-      "c": ohlc["close"].astype(float).values,
-  })
-  df["ema21"] = df["c"].ewm(span=EMA_LEN, adjust=False).mean()
-  return df.reset_index(drop=True)
+col_c1, col_c2, col_c3 = st.columns([1, 1, 1])
+cap_start = col_c1.number_input("Virtual Capital ($)", min_value=100.0, value=10000.0, step=500.0)
+qty_eth = col_c2.number_input("Total Qty (ETH)", min_value=0.01, value=1.0, step=0.1)
+run_btn = col_c3.button("Fetch & Run ETH Backtest", type="primary")
 
 
-def try_coingecko():
-  url = "https://api.coingecko.com/api/v3/coins/ethereum/market_chart"
-  r = requests.get(url, params={"vs_currency": "usd", "days": "7"}, timeout=6)
-  if r.status_code != 200:
-    return None
-  prices = r.json().get("prices", [])
-  if len(prices) < 60:
-    return None
-  ts_arr = [int(p[0]) // 1000 for p in prices]
-  px_arr = [float(p[1]) for p in prices]
-  return build_3m_from_prices(ts_arr, px_arr)
-
-
-def try_cryptocompare():
-  url = "https://min-api.cryptocompare.com/data/v2/histominute"
-  r = requests.get(
-      url,
-      params={"fsym": "ETH", "tsym": "USD", "limit": 2000, "aggregate": 3},
-      timeout=6,
+def normalize_3m(rows):
+  if not rows:
+    return pd.DataFrame(columns=["dt", "o", "h", "l", "c"])
+  raw = pd.DataFrame(rows)
+  raw["dt"] = pd.to_datetime(raw["dt"], errors="coerce", utc=True).dt.tz_convert(None)
+  for col in ["o", "h", "l", "c"]:
+    raw[col] = pd.to_numeric(raw[col], errors="coerce")
+  raw = raw.dropna(subset=["dt", "o", "h", "l", "c"]).sort_values("dt").drop_duplicates("dt")
+  if raw.empty:
+    return pd.DataFrame(columns=["dt", "o", "h", "l", "c"])
+  return (
+      raw.set_index("dt")
+      .resample("3min")
+      .agg({"o": "first", "h": "max", "l": "min", "c": "last"})
+      .dropna()
+      .reset_index()
   )
-  if r.status_code != 200:
-    return None
-  data = r.json().get("Data", {}).get("Data", [])
-  if len(data) < 60:
-    return None
-  df = pd.DataFrame(data)
-  df = df[df["close"] > 0].copy()
-  df["dt"] = pd.to_datetime(df["time"], unit="s")
-  for k in ["open", "high", "low", "close"]:
-    df[k] = pd.to_numeric(df[k], errors="coerce")
-  df = df.dropna(subset=["open", "high", "low", "close"]).sort_values("dt").reset_index(drop=True)
-  out = pd.DataFrame({
-      "dt": df["dt"],
-      "o": df["open"],
-      "h": df["high"],
-      "l": df["low"],
-      "c": df["close"],
-  })
-  out["ema21"] = out["c"].ewm(span=EMA_LEN, adjust=False).mean()
-  return out
 
 
-def try_binance():
-  url = "https://api.binance.com/api/v3/klines"
-  r = requests.get(url, params={"symbol": "ETHUSDT", "interval": "3m", "limit": 1000}, timeout=5)
-  if r.status_code != 200 or not r.json():
-    return None
-  rows = [[x[0], x[1], x[2], x[3], x[4]] for x in r.json()]
-  df = pd.DataFrame(rows, columns=["t", "o", "h", "l", "c"])
-  df["ts"] = pd.to_numeric(df["t"], errors="coerce").fillna(0).astype("int64") // 1000
-  for k in ["o", "h", "l", "c"]:
-    df[k] = pd.to_numeric(df[k], errors="coerce")
-  df = df.dropna(subset=["o", "h", "l", "c"]).sort_values("ts").reset_index(drop=True)
-  out = pd.DataFrame({
-      "dt": pd.to_datetime(df["ts"], unit="s"),
-      "o": df["o"],
-      "h": df["h"],
-      "l": df["l"],
-      "c": df["c"],
-  })
-  out["ema21"] = out["c"].ewm(span=EMA_LEN, adjust=False).mean()
-  return out
-
-
-def fallback_synthetic_df(n_bars=1500):
-  rng = np.random.default_rng(19)
-  idx = pd.date_range(end=datetime.now(timezone.utc), periods=n_bars, freq="3min")
-  close = 2850.0 + np.cumsum(rng.normal(0.0, 9.0, size=n_bars))
-  open_p = np.roll(close, 1)
-  open_p[0] = close[0]
-  high = np.maximum(open_p, close) + rng.uniform(2.0, 15.0, size=n_bars)
-  low = np.minimum(open_p, close) - rng.uniform(2.0, 15.0, size=n_bars)
-  df = pd.DataFrame({"dt": idx, "o": open_p, "h": high, "l": low, "c": close})
-  df["ema21"] = df["c"].ewm(span=EMA_LEN, adjust=False).mean()
-  return df
-
-
-def load_multi_feed():
-  feeds = [
-      ("1. CoinGecko ETH/USD", try_coingecko),
-      ("2. CryptoCompare ETH/USD", try_cryptocompare),
-      ("3. Binance ETHUSDT", try_binance),
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_delta_eth_multi_year(n_years: int, step_days: int):
+  end_dt = datetime.now(timezone.utc)
+  start_dt = end_dt - timedelta(days=int(n_years) * 365)
+  endpoints = [
+      "https://api.india.delta.exchange/v2/history/candles",
+      "https://api.delta.exchange/v2/history/candles",
   ]
-  for name, fn in feeds:
-    try:
-      d = fn()
-      if d is not None and len(d) >= 60:
-        return d, name
-    except Exception:
-      pass
-  return fallback_synthetic_df(), "4. Synthetic Fallback Feed"
+  symbols = ["ETHUSD", "ETHUSDT"]
 
-
-def sig_at_3m(i, up_f, o, h, l, c, ema21, lb, tol):
-  for k in range(1, lb + 1):
-    idx = i - k
-    if idx < EMA_LEN + 2:
+  active_url = None
+  active_sym = None
+  for u in endpoints:
+    for sym in symbols:
+      try:
+        probe = requests.get(
+            u,
+            params={
+                "symbol": sym,
+                "resolution": "3m",
+                "start": int((end_dt - timedelta(days=2)).timestamp()),
+                "end": int(end_dt.timestamp()),
+            },
+            timeout=10,
+        )
+        if probe.status_code == 200 and ((probe.json() or {}).get("result") or []):
+          active_url = u
+          active_sym = sym
+          break
+      except Exception:
+        continue
+    if active_url is not None:
       break
-    near = (abs(h[idx] - ema21[idx]) <= tol) or (abs(l[idx] - ema21[idx]) <= tol)
-    if up_f and near and c[idx] < o[idx] and h[i] > h[idx]:
-      return "BUY", float(h[idx])
-    if (not up_f) and near and c[idx] > o[idx] and l[i] < l[idx]:
-      return "SELL", float(l[idx])
-  return None, None
+
+  if active_url is None or active_sym is None:
+    return pd.DataFrame(columns=["dt", "o", "h", "l", "c"]), "Delta ETH endpoint reachable nathi"
+
+  all_rows = []
+  cur_end = end_dt
+  max_chunks = (int(n_years) * 365 // max(1, int(step_days))) + 2
+  empty_streak = 0
+
+  for _ in range(max_chunks):
+    if cur_end <= start_dt:
+      break
+    cur_start = max(start_dt, cur_end - timedelta(days=int(step_days)))
+    try:
+      r = requests.get(
+          active_url,
+          params={
+              "symbol": active_sym,
+              "resolution": "3m",
+              "start": int(cur_start.timestamp()),
+              "end": int(cur_end.timestamp()),
+          },
+          timeout=10,
+      )
+      arr = ((r.json() or {}).get("result") or []) if r.status_code == 200 else []
+    except Exception:
+      arr = []
+
+    if not arr:
+      empty_streak += 1
+      if empty_streak >= 3:
+        break
+    else:
+      empty_streak = 0
+      for x in arr:
+        if isinstance(x, dict) and "time" in x:
+          all_rows.append({
+              "dt": pd.to_datetime(int(x["time"]), unit="s", utc=True),
+              "o": x.get("open"),
+              "h": x.get("high"),
+              "l": x.get("low"),
+              "c": x.get("close"),
+          })
+    cur_end = cur_start
+
+  df = normalize_3m(all_rows)
+  if df.empty:
+    return df, "No 3m ETH candles returned"
+  span_days = (df["dt"].max() - df["dt"].min()).total_seconds() / 86400.0
+  return df, f"Delta ({active_url.split('/')[2]} | {active_sym}) | Actual Span: {span_days:.1f} days"
 
 
-def add_row(logs, bal, dt_str, side, entry_px, status, pts_val, q_size):
-  pnl_usd = pts_val * q_size
-  new_bal = bal + pnl_usd
-  logs.append({
-      "Time (UTC)": dt_str,
-      "Side": side,
-      "Entry": round(entry_px, 2),
-      "Status": status,
-      "Pts": pts_val,
-      "PnL ($)": round(pnl_usd, 2),
-      "Balance ($)": round(new_bal, 2),
-  })
-  return new_bal
+def build_m15_setup_map(df: pd.DataFrame, fvg_win: int):
+  m15 = (
+      df.set_index("dt")
+      .resample("15min")
+      .agg({"o": "first", "h": "max", "l": "min", "c": "last"})
+      .dropna()
+  )
+
+  ts_list = m15.index.tolist()
+  h_arr = m15["h"].tolist()
+  l_arr = m15["l"].tolist()
+
+  setup_map = {}
+  for j in range(max(4, fvg_win + 2), len(m15)):
+    start_k = max(2, j - fvg_win)
+
+    bull_fvg_idx = None
+    for k in range(j - 1, start_k - 1, -1):
+      if h_arr[k - 2] < l_arr[k]:
+        bull_fvg_idx = k
+        break
+
+    bear_fvg_idx = None
+    for k in range(j - 1, start_k - 1, -1):
+      if l_arr[k - 2] > h_arr[k]:
+        bear_fvg_idx = k
+        break
+
+    buy_setup = None
+    if bull_fvg_idx is not None:
+      sw_l = float(min(l_arr[max(0, bull_fvg_idx - 3) : bull_fvg_idx + 1]))
+      sw_h = float(max(h_arr[bull_fvg_idx:j]))
+      fib_05_buy = sw_l + 0.5 * (sw_h - sw_l)
+      buy_setup = (fib_05_buy, sw_l)
+
+    sell_setup = None
+    if bear_fvg_idx is not None:
+      sw_h = float(max(h_arr[max(0, bear_fvg_idx - 3) : bear_fvg_idx + 1]))
+      sw_l = float(min(l_arr[bear_fvg_idx:j]))
+      fib_05_sell = sw_h - 0.5 * (sw_h - sw_l)
+      sell_setup = (fib_05_sell, sw_h)
+
+    setup_map[pd.Timestamp(ts_list[j])] = (buy_setup, sell_setup)
+
+  return setup_map
 
 
-def run_live_paper(df, lb, tol, max_sl_cnt, start_bal, q_size):
-  m30 = df.set_index("dt").resample("30min").agg({"c": "last"}).dropna()
-  m30["up"] = (m30["c"] > m30["c"].ewm(span=EMA_LEN, adjust=False).mean()).shift(1)
-  m30_map = {pd.Timestamp(k): bool(v) for k, v in m30["up"].dropna().items()}
-  o, h, l, c, ema21 = df["o"].tolist(), df["h"].tolist(), df["l"].tolist(), df["c"].tolist(), df["ema21"].tolist()
-  dt_lbls = df["dt"].dt.strftime("%Y-%m-%d %H:%M").tolist()
-  days = df["dt"].dt.strftime("%Y-%m-%d").tolist()
-  m30k = df["dt"].dt.floor("30min").tolist()
-  logs, bal = [], float(start_bal)
-  in_p, side, entry_px, sl, tp1, tp2, got_half, e_day = False, "", 0.0, 0.0, 0.0, 0.0, False, ""
-  cur_d, cnt, sl_cnt, d_tp = "", 0, 0, 0.0
-  for i in range(30, len(df)):
-    if days[i] != cur_d:
-      cur_d, cnt, sl_cnt, d_tp = days[i], 0, 0, 0.0
-    if in_p:
-      if not got_half:
-        hit_sl = (l[i] <= sl) if side == "BUY" else (h[i] >= sl)
-        hit_tp1 = (h[i] >= tp1) if side == "BUY" else (l[i] <= tp1)
-        hit_tp2 = (h[i] >= tp2) if side == "BUY" else (l[i] <= tp2)
-        if hit_sl:
-          bal = add_row(logs, bal, dt_lbls[i], side, entry_px, "SL", -SL_PTS, q_size)
-          if e_day == cur_d:
-            sl_cnt += 1
-          in_p = False
-        elif hit_tp2:
-          pts_val = 0.5 * TP1_PTS + 0.5 * TP2_PTS
-          bal = add_row(logs, bal, dt_lbls[i], side, entry_px, "FULL_TP", pts_val, q_size)
-          if e_day == cur_d:
-            d_tp += pts_val
-          in_p = False
-        elif hit_tp1:
-          got_half = True
-          sl = entry_px
+def check_buy_3m(i, o, h, l, c, fib_05, sw_l, buf_pct):
+  if i < 6 or fib_05 <= 0:
+    return None
+  g_idx, r1, r2, r3 = i - 4, i - 3, i - 2, i - 1
+  if not (c[g_idx] > o[g_idx] and c[r1] < o[r1] and c[r2] < o[r2] and c[r3] < o[r3]):
+    return None
+  tol = fib_05 * (buf_pct / 100.0)
+  win_low = float(min(l[g_idx : i + 1]))
+  win_high = float(max(h[g_idx : i + 1]))
+  in_05_zone = (win_low <= fib_05 + tol) and (win_high >= fib_05 - tol)
+  if in_05_zone and h[i] > h[g_idx]:
+    sl_ref = min(sw_l, float(min(l[g_idx:i])))
+    return float(h[g_idx]), float(sl_ref)
+  return None
+
+
+def check_sell_3m(i, o, h, l, c, fib_05, sw_h, buf_pct):
+  if i < 6 or fib_05 <= 0:
+    return None
+  r_idx, g1, g2, g3 = i - 4, i - 3, i - 2, i - 1
+  if not (c[r_idx] < o[r_idx] and c[g1] > o[g1] and c[g2] > o[g2] and c[g3] > o[g3]):
+    return None
+  tol = fib_05 * (buf_pct / 100.0)
+  win_low = float(min(l[r_idx : i + 1]))
+  win_high = float(max(h[r_idx : i + 1]))
+  in_05_zone = (win_low <= fib_05 + tol) and (win_high >= fib_05 - tol)
+  if in_05_zone and l[i] < l[r_idx]:
+    sl_ref = max(sw_h, float(max(h[r_idx:i])))
+    return float(l[r_idx]), float(sl_ref)
+  return None
+
+
+def calc_streak_and_dd_days(logs_df: pd.DataFrame):
+  if logs_df.empty:
+    return 0, 0.0, 0.0
+
+  cur_loss_streak = 0
+  max_loss_streak = 0
+  cur_streak_start = None
+  max_streak_days = 0.0
+
+  peak_pnl = 0.0
+  peak_dt = None
+  max_dd_days = 0.0
+
+  for _, row in logs_df.iterrows():
+    dt_val = row["_dt"]
+    pnl_val = float(row["Net PnL ($)"])
+    cum_pnl_val = float(row["Cum PnL ($)"])
+
+    if pnl_val < 0:
+      if cur_loss_streak == 0:
+        cur_streak_start = dt_val
+      cur_loss_streak += 1
+      if cur_loss_streak > max_loss_streak:
+        max_loss_streak = cur_loss_streak
+      if cur_streak_start is not None:
+        s_days = (dt_val - cur_streak_start).total_seconds() / 86400.0
+        if s_days > max_streak_days:
+          max_streak_days = s_days
+    else:
+      cur_loss_streak = 0
+      cur_streak_start = None
+
+    if peak_dt is None or cum_pnl_val >= peak_pnl:
+      peak_pnl = cum_pnl_val
+      peak_dt = dt_val
+    else:
+      d_days = (dt_val - peak_dt).total_seconds() / 86400.0
+      if d_days > max_dd_days:
+        max_dd_days = d_days
+
+  return max_loss_streak, round(max_streak_days, 1), round(max_dd_days, 1)
+
+
+def run_eth_backtest(
+    df: pd.DataFrame,
+    fvg_win: int,
+    buf_pct: float,
+    sl_min: float,
+    sl_max: float,
+    max_daily_sl: int,
+    start_bal: float,
+    qty: float,
+    fee_pct: float,
+    slip_pts: float,
+):
+  if df is None or len(df) < max(fvg_win * 5, 30):
+    return pd.DataFrame(), float(start_bal), 0.0, 0.0, 0, 0.0, 0.0, 0.0
+
+  setup_map = build_m15_setup_map(df, fvg_win)
+  o = df["o"].tolist()
+  h = df["h"].tolist()
+  l = df["l"].tolist()
+  c = df["c"].tolist()
+  dt_list = df["dt"].tolist()
+  dt_str = df["dt"].dt.strftime("%Y-%m-%d %H:%M").tolist()
+  day_str_list = df["dt"].dt.strftime("%Y-%m-%d").tolist()
+  m15_keys = df["dt"].dt.floor("15min").tolist()
+
+  logs = []
+  bal = float(start_bal)
+  peak_bal = float(start_bal)
+  max_dd_usd = 0.0
+
+  cum_pnl = 0.0
+  peak_pnl = 0.0
+  max_dd_pnl = 0.0
+  total_fees_paid = 0.0
+
+  in_pos = False
+  side = ""
+  entry_px = 0.0
+  exec_entry_px = 0.0
+  sl_px = 0.0
+  tp_px = 0.0
+
+  cur_day = ""
+  daily_sl_hits = 0
+
+  fee_rate = float(fee_pct) / 100.0
+  slip_val = float(slip_pts)
+  trade_qty = float(qty)
+  sl_cap_daily = int(max_daily_sl)
+
+  def close_trade(idx_i, exit_lbl, exit_px_raw):
+    nonlocal bal, peak_bal, max_dd_usd, cum_pnl, peak_pnl, max_dd_pnl, total_fees_paid, in_pos, daily_sl_hits
+    if side == "BUY":
+      eff_exit = float(exit_px_raw) - slip_val
+      raw_pts = eff_exit - exec_entry_px
+    else:
+      eff_exit = float(exit_px_raw) + slip_val
+      raw_pts = exec_entry_px - eff_exit
+
+    gross_pnl = raw_pts * trade_qty
+    trade_fee = ((exec_entry_px * trade_qty) + (eff_exit * trade_qty)) * fee_rate
+    net_pnl = gross_pnl - trade_fee
+
+    total_fees_paid += trade_fee
+    bal += net_pnl
+    cum_pnl += net_pnl
+
+    if bal > peak_bal:
+      peak_bal = bal
+    dd_usd = peak_bal - bal
+    if dd_usd > max_dd_usd:
+      max_dd_usd = dd_usd
+
+    if cum_pnl > peak_pnl:
+      peak_pnl = cum_pnl
+    dd_pnl = peak_pnl - cum_pnl
+    if dd_pnl > max_dd_pnl:
+      max_dd_pnl = dd_pnl
+
+    if exit_lbl == "SL":
+      daily_sl_hits += 1
+
+    in_pos = False
+
+    logs.append({
+        "_dt": dt_list[idx_i],
+        "Time": dt_str[idx_i],
+        "Side": side,
+        "Qty": round(trade_qty, 4),
+        "Entry": round(exec_entry_px, 2),
+        "SL": round(sl_px, 2),
+        "TP (1:2.5)": round(tp_px, 2),
+        "Exit": exit_lbl,
+        "DaySLs": daily_sl_hits,
+        "Pts": round(raw_pts, 2),
+        "Fee ($)": round(trade_fee, 2),
+        "Net PnL ($)": round(net_pnl, 2),
+        "Cum PnL ($)": round(cum_pnl, 2),
+        "DD ($)": round(dd_usd, 2),
+        "Balance ($)": round(bal, 2),
+    })
+
+  for i in range(8, len(df)):
+    d_key = day_str_list[i]
+    if d_key != cur_day:
+      cur_day = d_key
+      daily_sl_hits = 0
+
+    if in_pos:
+      if side == "BUY":
+        if l[i] <= sl_px:
+          close_trade(i, "SL", sl_px)
+          continue
+        if h[i] >= tp_px:
+          close_trade(i, "TP_1:2.5", tp_px)
+          continue
       else:
-        hit_be = (l[i] <= sl) if side == "BUY" else (h[i] >= sl)
-        hit_tp2 = (h[i] >= tp2) if side == "BUY" else (l[i] <= tp2)
-        if hit_tp2:
-          pts_val = 0.5 * TP1_PTS + 0.5 * TP2_PTS
-          bal = add_row(logs, bal, dt_lbls[i], side, entry_px, "FULL_TP", pts_val, q_size)
-          if e_day == cur_d:
-            d_tp += pts_val
-          in_p = False
-        elif hit_be:
-          pts_val = 0.5 * TP1_PTS
-          bal = add_row(logs, bal, dt_lbls[i], side, entry_px, "HALF_TP_BE", pts_val, q_size)
-          if e_day == cur_d:
-            d_tp += pts_val
-          in_p = False
+        if h[i] >= sl_px:
+          close_trade(i, "SL", sl_px)
+          continue
+        if l[i] <= tp_px:
+          close_trade(i, "TP_1:2.5", tp_px)
+          continue
       continue
-    if sl_cnt >= max_sl_cnt or cnt >= MAX_TR or d_tp >= MAX_TP:
+
+    if daily_sl_hits >= sl_cap_daily:
       continue
-    up_f = m30_map.get(m30k[i])
-    if up_f is None:
+
+    pair = setup_map.get(m15_keys[i])
+    if pair is None:
       continue
-    s_side, s_px = sig_at_3m(i, up_f, o, h, l, c, ema21, lb, tol)
-    if s_side == "BUY":
-      in_p, side, entry_px, got_half = True, "BUY", s_px, False
-      sl, tp1, tp2 = s_px - SL_PTS, s_px + TP1_PTS, s_px + TP2_PTS
-      e_day, cnt = days[i], cnt + 1
-    elif s_side == "SELL":
-      in_p, side, entry_px, got_half = True, "SELL", s_px, False
-      sl, tp1, tp2 = s_px + SL_PTS, s_px - TP1_PTS, s_px - TP2_PTS
-      e_day, cnt = days[i], cnt + 1
-  active_info = f"{side} @ {round(entry_px, 2)} (SL {round(sl, 2)}, TP1 {round(tp1, 2)}, TP2 {round(tp2, 2)})" if in_p else "None (Flat)"
-  today_sl = sl_cnt if days[-1] == cur_d else 0
-  no_trade_today = today_sl >= max_sl_cnt
-  return pd.DataFrame(logs), bal, active_info, today_sl, no_trade_today
+    buy_setup, sell_setup = pair
+
+    opened = False
+    if buy_setup is not None:
+      fib_05_b, sw_l_b = buy_setup
+      sig = check_buy_3m(i, o, h, l, c, fib_05_b, sw_l_b, buf_pct)
+      if sig is not None:
+        ep, raw_sl = sig
+        raw_d = ep - raw_sl
+        if raw_d >= sl_min:
+          d_use = min(sl_max, raw_d)
+          in_pos, side, opened = True, "BUY", True
+          entry_px = ep
+          exec_entry_px = ep + slip_val
+          sl_px = ep - d_use
+          tp_px = ep + d_use * TARGET_RR
+
+    if (not opened) and (sell_setup is not None):
+      fib_05_s, sw_h_s = sell_setup
+      sig = check_sell_3m(i, o, h, l, c, fib_05_s, sw_h_s, buf_pct)
+      if sig is not None:
+        ep, raw_sl = sig
+        raw_d = raw_sl - ep
+        if raw_d >= sl_min:
+          d_use = min(sl_max, raw_d)
+          in_pos, side = True, "SELL"
+          entry_px = ep
+          exec_entry_px = ep - slip_val
+          sl_px = ep + d_use
+          tp_px = ep - d_use * TARGET_RR
+
+  out_df = pd.DataFrame(logs)
+  max_ls, max_ls_days, max_dd_days = calc_streak_and_dd_days(out_df)
+  return out_df, bal, max_dd_pnl, max_dd_usd, max_ls, max_ls_days, max_dd_days, total_fees_paid
 
 
-if True:
-  df, src = load_multi_feed()
-  res_df, end_bal, active_pos, today_sl_cnt, no_trade_flag = run_live_paper(
-      df, int(lookback), int(ema_tol), int(max_sl_day), cap_start, qty_eth
+if run_btn:
+  with st.spinner("Fetching multi-chunk Delta ETH 3m history..."):
+    df, info_msg = fetch_delta_eth_multi_year(int(years_opt), int(chunk_days))
+
+  if df.empty:
+    st.error(f"ETH data load nathi thayo: {info_msg}")
+    st.stop()
+
+  (
+      res,
+      end_bal,
+      max_dd_pnl,
+      max_dd_usd,
+      max_ls,
+      max_ls_days,
+      max_dd_days,
+      total_fees_paid,
+  ) = run_eth_backtest(
+      df,
+      int(m15_fvg_win),
+      float(zone_buf_pct),
+      float(min_sl),
+      float(max_sl),
+      int(daily_sl_limit),
+      float(cap_start),
+      float(qty_eth),
+      float(fee_pct_side),
+      float(slip_pts_side),
   )
-  last_px = round(float(df["c"].iloc[-1]), 2)
-  rule_txt = "NO TRADE (Max SL Reached)" if no_trade_flag else "ACTIVE"
   st.caption(
-      f"Feed: {src} | Last ETH: {last_px} | Active Paper Trade: {active_pos} | "
-      f"Today SL Count: {today_sl_cnt}/{max_sl_day} | Daily Rule: {rule_txt}"
+      f"{info_msg} | From {df['dt'].min().strftime('%Y-%m-%d %H:%M')} to {df['dt'].max().strftime('%Y-%m-%d %H:%M')} | 3m Bars: {len(df)}"
   )
-  if res_df.empty:
-    st.info("Active Paper Trade: None (Flat) — nava 3m signal ni pratiksha che.")
-  else:
-    win_cnt = int((res_df["Status"] != "SL").sum())
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Closed Paper Trades", len(res_df))
-    c2.metric("Win Rate %", round(win_cnt / len(res_df) * 100, 1))
-    c3.metric("Net Points", round(float(res_df["Pts"].sum()), 1))
-    c4.metric("Paper Balance ($)", round(end_bal, 2))
-    st.subheader("Live Paper Trade Execution Log")
-    st.dataframe(res_df.tail(30), hide_index=True, use_container_width=True)
-  if auto_ref and not run_btn:
-    import time
-    time.sleep(30)
-    st.rerun()
+
+  if res.empty:
+    st.warning("Aa ETH data ma koi closed trade malya nathi.")
+    st.stop()
+
+  wins = int((res["Net PnL ($)"] > 0).sum())
+  c1, c2, c3, c4, c5 = st.columns(5)
+  c1.metric("Total Trades", len(res))
+  c2.metric("Win Rate %", round(wins / len(res) * 100, 1))
+  c3.metric("Net PnL ($)", round(float(res["Net PnL ($)"].sum()), 2))
+  c4.metric("Final Balance ($)", round(end_bal, 2))
+  c5.metric("Max Drawdown ($)", round(max_dd_usd, 2))
+
+  d1, d2, d3, d4 = st.columns(4)
+  d1.metric("Max Loss Streak (Trades)", max_ls)
+  d2.metric("Max Loss Streak (Days)", max_ls_days)
+  d3.metric("Max DD Duration (Days)", max_dd_days)
+  d4.metric("Total Fees ($)", round(total_fees_paid, 2))
+
+  st.subheader("ETH Cumulative PnL Curve ($)")
+  st.line_chart(res.set_index("Time")["Cum PnL ($)"])
+
+  st.subheader("ETH 1:2.5 Trade Log")
+  st.dataframe(res.drop(columns=["_dt"]).tail(60), hide_index=True, use_container_width=True)
