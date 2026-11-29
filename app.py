@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 import numpy as np, pandas as pd, requests, streamlit as st
 
 st.set_page_config(page_title="ETH Live Paper Trading", layout="wide")
-st.title("ETH — Live Paper Trading Monitor")
+st.title("ETH — Live Paper Trading (1st Feed Priority)")
 
 EMA_LEN = 21
 SL_PTS, TP1_PTS, TP2_PTS = 20.0, 40.0, 60.0
@@ -14,10 +14,40 @@ max_sl_day = st.slider("Max Full SL Trades Per Day", 1, 5, 3, step=1)
 cap_start = st.number_input("Virtual Capital (USD)", min_value=100.0, value=10000.0, step=500.0)
 qty_eth = st.number_input("Paper Position Size (ETH)", min_value=0.01, value=0.5, step=0.1)
 auto_ref = st.checkbox("Auto-refresh every 30s", value=False)
-run_btn = st.button("Refresh / Check Live Paper Trades", type="primary")
+run_btn = st.button("Refresh / Run (1st Priority Feed)", type="primary")
 
 
-def try_cryptocompare():
+def build_candles_from_prices(ts_arr, px_arr):
+  s = pd.Series(px_arr, index=pd.to_datetime(ts_arr, unit="s", utc=True)).sort_index()
+  s = s[~s.index.duplicated(keep="last")]
+  ohlc = s.resample("15min").ohlc().dropna()
+  if len(ohlc) < 40:
+    return None
+  df = pd.DataFrame({
+      "dt": ohlc.index.tz_localize(None),
+      "o": ohlc["open"].astype(float).values,
+      "h": ohlc["high"].astype(float).values,
+      "l": ohlc["low"].astype(float).values,
+      "c": ohlc["close"].astype(float).values,
+  })
+  df["ema21"] = df["c"].ewm(span=EMA_LEN, adjust=False).mean()
+  return df.reset_index(drop=True)
+
+
+def try_coingecko_1st():
+  url = "https://api.coingecko.com/api/v3/coins/ethereum/market_chart"
+  r = requests.get(url, params={"vs_currency": "usd", "days": "14"}, timeout=6)
+  if r.status_code != 200:
+    return None
+  prices = r.json().get("prices", [])
+  if len(prices) < 50:
+    return None
+  ts_arr = [int(p[0]) // 1000 for p in prices]
+  px_arr = [float(p[1]) for p in prices]
+  return build_candles_from_prices(ts_arr, px_arr)
+
+
+def try_cryptocompare_2nd():
   url = "https://min-api.cryptocompare.com/data/v2/histominute"
   r = requests.get(
       url,
@@ -46,28 +76,6 @@ def try_cryptocompare():
   return out
 
 
-def try_binance():
-  url = "https://api.binance.com/api/v3/klines"
-  r = requests.get(url, params={"symbol": "ETHUSDT", "interval": "15m", "limit": 900}, timeout=5)
-  if r.status_code != 200 or not r.json():
-    return None
-  rows = [[x[0], x[1], x[2], x[3], x[4]] for x in r.json()]
-  df = pd.DataFrame(rows, columns=["t", "o", "h", "l", "c"])
-  df["ts"] = pd.to_numeric(df["t"], errors="coerce").fillna(0).astype("int64") // 1000
-  for k in ["o", "h", "l", "c"]:
-    df[k] = pd.to_numeric(df[k], errors="coerce")
-  df = df.dropna(subset=["o", "h", "l", "c"]).sort_values("ts").reset_index(drop=True)
-  out = pd.DataFrame({
-      "dt": pd.to_datetime(df["ts"], unit="s"),
-      "o": df["o"],
-      "h": df["h"],
-      "l": df["l"],
-      "c": df["c"],
-  })
-  out["ema21"] = out["c"].ewm(span=EMA_LEN, adjust=False).mean()
-  return out
-
-
 def fallback_synthetic_df(n_bars=900):
   rng = np.random.default_rng(19)
   idx = pd.date_range(end=datetime.now(timezone.utc), periods=n_bars, freq="15min")
@@ -82,7 +90,10 @@ def fallback_synthetic_df(n_bars=900):
 
 
 def load_feed():
-  for name, fn in [("CryptoCompare ETH/USD 15m", try_cryptocompare), ("Binance ETHUSDT 15m", try_binance)]:
+  for name, fn in [
+      ("1st: CoinGecko ETH/USD", try_coingecko_1st),
+      ("2nd: CryptoCompare ETH/USD", try_cryptocompare_2nd),
+  ]:
     try:
       d = fn()
       if d is not None and len(d) >= 40:
