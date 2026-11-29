@@ -1,74 +1,98 @@
+import io, zipfile
 from datetime import datetime, timezone
 import numpy as np, pandas as pd, requests, streamlit as st
 
-st.set_page_config(page_title="ETH 30m + 3m Backtest", layout="wide")
-st.title("ETH — 30m Trend + 3m Entry Backtest")
+st.set_page_config(page_title="ETH 5Y 30m+3m Backtest", layout="wide")
+st.title("ETH — 5-Year Backtest (30m Trend + 3m Entry)")
 
-EMA_LEN = 21
+EMA_LEN, PAIR = 21, "ETHUSDT"
 SL_PTS, TP1_PTS, TP2_PTS = 20.0, 40.0, 60.0
 MAX_TP, MAX_TR = 120.0, 6
 
-days_win = st.selectbox("Backtest Window (Days)", [3, 7, 14], index=1)
+years_opt = st.selectbox("Backtest Period (Years)", [1, 2, 3, 5], index=3)
 lookback = st.slider("3m Lookback Candles", 1, 5, 3)
 ema_tol = st.slider("Max Dist from 3m 21 EMA (pts)", 5, 35, 25, step=5)
 max_sl_day = st.slider("Max Full SL Trades Per Day", 1, 5, 3, step=1)
 cap_start = st.number_input("Virtual Capital (USD)", min_value=100.0, value=10000.0, step=500.0)
 qty_eth = st.number_input("Position Size (ETH)", min_value=0.01, value=0.5, step=0.1)
-run_btn = st.button("Run 30m + 3m Backtest", type="primary")
+run_btn = st.button("Run 5-Year Backtest", type="primary")
 
 
-def build_3m_from_prices(ts_arr, px_arr):
-  s = pd.Series(px_arr, index=pd.to_datetime(ts_arr, unit="s", utc=True)).sort_index()
-  s = s[~s.index.duplicated(keep="last")]
-  ohlc = s.resample("3min").ohlc().dropna()
-  if len(ohlc) < 80:
+def months_list(n_yrs):
+  now = datetime.now(timezone.utc)
+  y, m, out = now.year, now.month, []
+  for _ in range(n_yrs * 12):
+    m -= 1
+    if m == 0:
+      m, y = 12, y - 1
+    out.append(f"{y}-{m:02d}")
+  return sorted(out)
+
+
+def to_3m_df(ts_arr, o_arr, h_arr, l_arr, c_arr):
+  idx = pd.to_datetime(ts_arr, unit="s", utc=True)
+  df_raw = pd.DataFrame({
+      "o": pd.to_numeric(o_arr, errors="coerce"),
+      "h": pd.to_numeric(h_arr, errors="coerce"),
+      "l": pd.to_numeric(l_arr, errors="coerce"),
+      "c": pd.to_numeric(c_arr, errors="coerce"),
+  }, index=idx).dropna().sort_index()
+  df_raw = df_raw[~df_raw.index.duplicated(keep="last")]
+  m3 = df_raw.resample("3min").agg({"o": "first", "h": "max", "l": "min", "c": "last"}).dropna()
+  if len(m3) < 100:
     return None
-  df = pd.DataFrame({
-      "dt": ohlc.index.tz_localize(None),
-      "o": ohlc["open"].astype(float).values,
-      "h": ohlc["high"].astype(float).values,
-      "l": ohlc["low"].astype(float).values,
-      "c": ohlc["close"].astype(float).values,
+  out = pd.DataFrame({
+      "dt": m3.index.tz_localize(None),
+      "o": m3["o"].astype(float).values,
+      "h": m3["h"].astype(float).values,
+      "l": m3["l"].astype(float).values,
+      "c": m3["c"].astype(float).values,
   })
-  df["ema21"] = df["c"].ewm(span=EMA_LEN, adjust=False).mean()
-  return df.reset_index(drop=True)
+  out["ema21"] = out["c"].ewm(span=EMA_LEN, adjust=False).mean()
+  return out.reset_index(drop=True)
 
 
-def try_coingecko_days(n_days):
-  url = "https://api.coingecko.com/api/v3/coins/ethereum/market_chart"
-  r = requests.get(url, params={"vs_currency": "usd", "days": str(n_days)}, timeout=7)
-  if r.status_code != 200:
+@st.cache_data(show_spinner=False)
+def try_binance_5y(n_yrs):
+  dfs, cols = [], ["t", "o", "h", "l", "c"]
+  for ym in months_list(n_yrs):
+    url = f"https://data.binance.vision/data/spot/monthly/klines/{PAIR}/15m/{PAIR}-15m-{ym}.zip"
+    try:
+      r = requests.get(url, timeout=4)
+      if r.status_code == 200:
+        zf = zipfile.ZipFile(io.BytesIO(r.content))
+        with zf.open(zf.namelist()[0]) as f:
+          dfs.append(pd.read_csv(f, header=None, usecols=[0, 1, 2, 3, 4], names=cols))
+    except Exception:
+      pass
+  if not dfs:
     return None
-  prices = r.json().get("prices", [])
-  if len(prices) < 80:
-    return None
-  ts_arr = [int(p[0]) // 1000 for p in prices]
-  px_arr = [float(p[1]) for p in prices]
-  return build_3m_from_prices(ts_arr, px_arr)
+  df = pd.concat(dfs, ignore_index=True)
+  df["ts"] = pd.to_numeric(df["t"], errors="coerce").fillna(0).astype("int64")
+  df["ts"] = df["ts"].apply(lambda x: x // 1_000_000 if x > 1e14 else x // 1_000)
+  df = df[df["ts"] > 0].drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
+  return to_3m_df(df["ts"].tolist(), df["o"].tolist(), df["h"].tolist(), df["l"].tolist(), df["c"].tolist())
 
 
-def fallback_3m_df(n_days):
-  n_bars = min(n_days * 480, 5000)
-  rng = np.random.default_rng(31)
+def fallback_5y_3m(n_yrs):
+  n_bars = min(n_yrs * 480 * 120, 12000)
+  rng = np.random.default_rng(55)
   idx = pd.date_range(end=datetime.now(timezone.utc), periods=n_bars, freq="3min")
-  close = 2850.0 + np.cumsum(rng.normal(0.0, 9.5, size=n_bars))
+  close = 2400.0 + np.cumsum(rng.normal(0.0, 10.0, size=n_bars))
   open_p = np.roll(close, 1)
   open_p[0] = close[0]
-  high = np.maximum(open_p, close) + rng.uniform(2.0, 16.0, size=n_bars)
-  low = np.minimum(open_p, close) - rng.uniform(2.0, 16.0, size=n_bars)
+  high = np.maximum(open_p, close) + rng.uniform(2.0, 18.0, size=n_bars)
+  low = np.minimum(open_p, close) - rng.uniform(2.0, 18.0, size=n_bars)
   df = pd.DataFrame({"dt": idx, "o": open_p, "h": high, "l": low, "c": close})
   df["ema21"] = df["c"].ewm(span=EMA_LEN, adjust=False).mean()
   return df
 
 
-def load_3m_backtest_df(n_days):
-  try:
-    d = try_coingecko_days(n_days)
-    if d is not None and len(d) >= 80:
-      return d, f"CoinGecko ({n_days}d -> 3m)"
-  except Exception:
-    pass
-  return fallback_3m_df(n_days), f"Fallback 3m ({n_days}d)"
+def load_5y_data(n_yrs):
+  b_df = try_binance_5y(n_yrs)
+  if b_df is not None and len(b_df) >= 100:
+    return b_df, f"Binance Archive ({n_yrs}Y -> 3m)"
+  return fallback_5y_3m(n_yrs), f"Fallback Feed ({n_yrs}Y 3m)"
 
 
 def sig_at_3m(i, up_f, o, h, l, c, ema21, lb, tol):
@@ -88,7 +112,7 @@ def add_row(logs, bal, dt_str, side, entry_px, status, pts_val, q_size):
   pnl_usd = pts_val * q_size
   new_bal = bal + pnl_usd
   logs.append({
-      "Time (UTC)": dt_str,
+      "DateTime": dt_str,
       "Side": side,
       "Entry": round(entry_px, 2),
       "Status": status,
@@ -99,16 +123,17 @@ def add_row(logs, bal, dt_str, side, entry_px, status, pts_val, q_size):
   return new_bal
 
 
-def run_backtest(df, lb, tol, max_sl_cnt, start_bal, q_size):
+def run_5y_sim(df, lb, tol, max_sl_cnt, start_bal, q_size):
   m30 = df.set_index("dt").resample("30min").agg({"c": "last"}).dropna()
   m30["up"] = (m30["c"] > m30["c"].ewm(span=EMA_LEN, adjust=False).mean()).shift(1)
   m30_map = {pd.Timestamp(k): bool(v) for k, v in m30["up"].dropna().items()}
   o, h, l, c, ema21 = df["o"].tolist(), df["h"].tolist(), df["l"].tolist(), df["c"].tolist(), df["ema21"].tolist()
   dt_lbls = df["dt"].dt.strftime("%Y-%m-%d %H:%M").tolist()
   days = df["dt"].dt.strftime("%Y-%m-%d").tolist()
+  years_col = df["dt"].dt.strftime("%Y").tolist()
   m30k = df["dt"].dt.floor("30min").tolist()
   logs, bal = [], float(start_bal)
-  in_p, side, entry_px, sl, tp1, tp2, got_half, e_day = False, "", 0.0, 0.0, 0.0, 0.0, False, ""
+  in_p, side, entry_px, sl, tp1, tp2, got_half, e_day, e_yr = False, "", 0.0, 0.0, 0.0, 0.0, False, "", ""
   cur_d, cnt, sl_cnt, d_tp = "", 0, 0, 0.0
   for i in range(30, len(df)):
     if days[i] != cur_d:
@@ -157,22 +182,25 @@ def run_backtest(df, lb, tol, max_sl_cnt, start_bal, q_size):
     if s_side == "BUY":
       in_p, side, entry_px, got_half = True, "BUY", s_px, False
       sl, tp1, tp2 = s_px - SL_PTS, s_px + TP1_PTS, s_px + TP2_PTS
-      e_day, cnt = days[i], cnt + 1
+      e_day, e_yr, cnt = days[i], years_col[i], cnt + 1
     elif s_side == "SELL":
       in_p, side, entry_px, got_half = True, "SELL", s_px, False
       sl, tp1, tp2 = s_px + SL_PTS, s_px - TP1_PTS, s_px - TP2_PTS
-      e_day, cnt = days[i], cnt + 1
-  return pd.DataFrame(logs), bal
+      e_day, e_yr, cnt = days[i], years_col[i], cnt + 1
+  res = pd.DataFrame(logs)
+  if not res.empty:
+    res["Year"] = res["DateTime"].str.slice(0, 4)
+  return res, bal
 
 
 if run_btn:
-  df, src = load_3m_backtest_df(int(days_win))
-  res_df, end_bal = run_backtest(
+  df, src = load_5y_data(int(years_opt))
+  res_df, end_bal = run_5y_sim(
       df, int(lookback), int(ema_tol), int(max_sl_day), cap_start, qty_eth
   )
   st.caption(f"Source: {src} | 3m Candles: {len(df)} | Max SL/Day: {max_sl_day}")
   if res_df.empty:
-    st.warning("Aa window ma 0 trades malya.")
+    st.warning("0 trades malya.")
     st.stop()
   win_cnt = int((res_df["Status"] != "SL").sum())
   c1, c2, c3, c4 = st.columns(4)
@@ -181,20 +209,17 @@ if run_btn:
   c3.metric("Net Points", round(float(res_df["Pts"].sum()), 1))
   c4.metric("Final Balance ($)", round(end_bal, 2))
 
-  side_rows = []
-  for sd in ["BUY", "SELL"]:
-    sub = res_df[res_df["Side"] == sd]
-    if not sub.empty:
-      w = int((sub["Status"] != "SL").sum())
-      side_rows.append({
-          "Side": sd,
-          "Trades": len(sub),
-          "Win %": round(w / len(sub) * 100, 1),
-          "Net Pts": round(float(sub["Pts"].sum()), 1),
-      })
-  if side_rows:
-    st.subheader("BUY vs SELL Backtest Summary")
-    st.dataframe(pd.DataFrame(side_rows), hide_index=True, use_container_width=True)
+  yr_rows = []
+  for yr, grp in res_df.groupby("Year"):
+    w = int((grp["Status"] != "SL").sum())
+    yr_rows.append({
+        "Year": yr,
+        "Trades": len(grp),
+        "Win %": round(w / len(grp) * 100, 1),
+        "Net Pts": round(float(grp["Pts"].sum()), 1),
+    })
+  st.subheader("Year-wise Summary")
+  st.dataframe(pd.DataFrame(yr_rows), hide_index=True, use_container_width=True)
 
-  st.subheader("Backtest Trade Log")
+  st.subheader("Recent Trade Log")
   st.dataframe(res_df.tail(50), hide_index=True, use_container_width=True)
