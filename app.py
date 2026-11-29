@@ -2,8 +2,8 @@ import io, zipfile
 from datetime import datetime, timezone
 import numpy as np, pandas as pd, requests, streamlit as st
 
-st.set_page_config(page_title="ETH 5Y 30m+3m Backtest", layout="wide")
-st.title("ETH — 5-Year Backtest (30m Trend + 3m Entry)")
+st.set_page_config(page_title="ETH 30m+3m Detail Backtest", layout="wide")
+st.title("ETH — 30m Trend + 3m Entry (BUY/SELL & Risk Detail)")
 
 EMA_LEN, PAIR = 21, "ETHUSDT"
 SL_PTS, TP1_PTS, TP2_PTS = 20.0, 40.0, 60.0
@@ -15,7 +15,7 @@ ema_tol = st.slider("Max Dist from 3m 21 EMA (pts)", 5, 35, 25, step=5)
 max_sl_day = st.slider("Max Full SL Trades Per Day", 1, 5, 3, step=1)
 cap_start = st.number_input("Virtual Capital (USD)", min_value=100.0, value=10000.0, step=500.0)
 qty_eth = st.number_input("Position Size (ETH)", min_value=0.01, value=0.5, step=0.1)
-run_btn = st.button("Run 5-Year Backtest", type="primary")
+run_btn = st.button("Run Detailed Backtest", type="primary")
 
 
 def months_list(n_yrs):
@@ -108,11 +108,12 @@ def sig_at_3m(i, up_f, o, h, l, c, ema21, lb, tol):
   return None, None
 
 
-def add_row(logs, bal, dt_str, side, entry_px, status, pts_val, q_size):
+def add_row(logs, bal, dt_str, day_str, side, entry_px, status, pts_val, q_size):
   pnl_usd = pts_val * q_size
   new_bal = bal + pnl_usd
   logs.append({
       "DateTime": dt_str,
+      "Date": day_str,
       "Side": side,
       "Entry": round(entry_px, 2),
       "Status": status,
@@ -130,10 +131,9 @@ def run_5y_sim(df, lb, tol, max_sl_cnt, start_bal, q_size):
   o, h, l, c, ema21 = df["o"].tolist(), df["h"].tolist(), df["l"].tolist(), df["c"].tolist(), df["ema21"].tolist()
   dt_lbls = df["dt"].dt.strftime("%Y-%m-%d %H:%M").tolist()
   days = df["dt"].dt.strftime("%Y-%m-%d").tolist()
-  years_col = df["dt"].dt.strftime("%Y").tolist()
   m30k = df["dt"].dt.floor("30min").tolist()
   logs, bal = [], float(start_bal)
-  in_p, side, entry_px, sl, tp1, tp2, got_half, e_day, e_yr = False, "", 0.0, 0.0, 0.0, 0.0, False, "", ""
+  in_p, side, entry_px, sl, tp1, tp2, got_half, e_day = False, "", 0.0, 0.0, 0.0, 0.0, False, ""
   cur_d, cnt, sl_cnt, d_tp = "", 0, 0, 0.0
   for i in range(30, len(df)):
     if days[i] != cur_d:
@@ -144,13 +144,13 @@ def run_5y_sim(df, lb, tol, max_sl_cnt, start_bal, q_size):
         hit_tp1 = (h[i] >= tp1) if side == "BUY" else (l[i] <= tp1)
         hit_tp2 = (h[i] >= tp2) if side == "BUY" else (l[i] <= tp2)
         if hit_sl:
-          bal = add_row(logs, bal, dt_lbls[i], side, entry_px, "SL", -SL_PTS, q_size)
+          bal = add_row(logs, bal, dt_lbls[i], days[i], side, entry_px, "SL", -SL_PTS, q_size)
           if e_day == cur_d:
             sl_cnt += 1
           in_p = False
         elif hit_tp2:
           pts_val = 0.5 * TP1_PTS + 0.5 * TP2_PTS
-          bal = add_row(logs, bal, dt_lbls[i], side, entry_px, "FULL_TP", pts_val, q_size)
+          bal = add_row(logs, bal, dt_lbls[i], days[i], side, entry_px, "FULL_TP", pts_val, q_size)
           if e_day == cur_d:
             d_tp += pts_val
           in_p = False
@@ -162,13 +162,13 @@ def run_5y_sim(df, lb, tol, max_sl_cnt, start_bal, q_size):
         hit_tp2 = (h[i] >= tp2) if side == "BUY" else (l[i] <= tp2)
         if hit_tp2:
           pts_val = 0.5 * TP1_PTS + 0.5 * TP2_PTS
-          bal = add_row(logs, bal, dt_lbls[i], side, entry_px, "FULL_TP", pts_val, q_size)
+          bal = add_row(logs, bal, dt_lbls[i], days[i], side, entry_px, "FULL_TP", pts_val, q_size)
           if e_day == cur_d:
             d_tp += pts_val
           in_p = False
         elif hit_be:
           pts_val = 0.5 * TP1_PTS
-          bal = add_row(logs, bal, dt_lbls[i], side, entry_px, "HALF_TP_BE", pts_val, q_size)
+          bal = add_row(logs, bal, dt_lbls[i], days[i], side, entry_px, "HALF_TP_BE", pts_val, q_size)
           if e_day == cur_d:
             d_tp += pts_val
           in_p = False
@@ -182,15 +182,23 @@ def run_5y_sim(df, lb, tol, max_sl_cnt, start_bal, q_size):
     if s_side == "BUY":
       in_p, side, entry_px, got_half = True, "BUY", s_px, False
       sl, tp1, tp2 = s_px - SL_PTS, s_px + TP1_PTS, s_px + TP2_PTS
-      e_day, e_yr, cnt = days[i], years_col[i], cnt + 1
+      e_day, cnt = days[i], cnt + 1
     elif s_side == "SELL":
       in_p, side, entry_px, got_half = True, "SELL", s_px, False
       sl, tp1, tp2 = s_px + SL_PTS, s_px - TP1_PTS, s_px - TP2_PTS
-      e_day, e_yr, cnt = days[i], years_col[i], cnt + 1
-  res = pd.DataFrame(logs)
-  if not res.empty:
-    res["Year"] = res["DateTime"].str.slice(0, 4)
-  return res, bal
+      e_day, cnt = days[i], cnt + 1
+  return pd.DataFrame(logs), bal
+
+
+def max_loss_streak(pts_series):
+  cur, best = 0, 0
+  for v in pts_series:
+    if v < 0:
+      cur += 1
+      best = max(best, cur)
+    else:
+      cur = 0
+  return best
 
 
 if run_btn:
@@ -202,24 +210,35 @@ if run_btn:
   if res_df.empty:
     st.warning("0 trades malya.")
     st.stop()
+
   win_cnt = int((res_df["Status"] != "SL").sum())
-  c1, c2, c3, c4 = st.columns(4)
+  streak_sl = max_loss_streak(res_df["Pts"].tolist())
+  day_pts = res_df.groupby("Date")["Pts"].sum()
+  worst_day_pts = round(float(day_pts.min()), 1)
+
+  c1, c2, c3, c4, c5 = st.columns(5)
   c1.metric("Total Trades", len(res_df))
   c2.metric("Win Rate %", round(win_cnt / len(res_df) * 100, 1))
   c3.metric("Net Points", round(float(res_df["Pts"].sum()), 1))
-  c4.metric("Final Balance ($)", round(end_bal, 2))
+  c4.metric("Max SL Streak", streak_sl)
+  c5.metric("Worst Day Pts", worst_day_pts)
 
-  yr_rows = []
-  for yr, grp in res_df.groupby("Year"):
-    w = int((grp["Status"] != "SL").sum())
-    yr_rows.append({
-        "Year": yr,
-        "Trades": len(grp),
-        "Win %": round(w / len(grp) * 100, 1),
-        "Net Pts": round(float(grp["Pts"].sum()), 1),
-    })
-  st.subheader("Year-wise Summary")
-  st.dataframe(pd.DataFrame(yr_rows), hide_index=True, use_container_width=True)
+  side_rows = []
+  for sd in ["BUY", "SELL"]:
+    sub = res_df[res_df["Side"] == sd]
+    if not sub.empty:
+      w = int((sub["Status"] != "SL").sum())
+      side_rows.append({
+          "Side": sd,
+          "Trades": len(sub),
+          "Win %": round(w / len(sub) * 100, 1),
+          "Net Pts": round(float(sub["Pts"].sum()), 1),
+      })
+  st.subheader("BUY vs SELL Performance")
+  st.dataframe(pd.DataFrame(side_rows), hide_index=True, use_container_width=True)
+
+  st.subheader("Exit Status Count")
+  st.dataframe(res_df["Status"].value_counts().reset_index().rename(columns={"index": "Status", "Status": "Count"}), hide_index=True, use_container_width=True)
 
   st.subheader("Recent Trade Log")
-  st.dataframe(res_df.tail(50), hide_index=True, use_container_width=True)
+  st.dataframe(res_df.drop(columns=["Date"]).tail(40), hide_index=True, use_container_width=True)
