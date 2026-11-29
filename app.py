@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 import numpy as np, pandas as pd, requests, streamlit as st
 
 st.set_page_config(page_title="ETH 21 EMA Max 3 SL/Day", layout="wide")
-st.title("ETH 21 EMA — Max 3 SL/Day (No Trade After 3 SL)")
+st.title("ETH 21 EMA — Max 3 SL/Day")
 
 EMA_LEN, PAIR = 21, "ETHUSDT"
 SL_PTS, TP1_PTS, TP2_PTS = 20.0, 40.0, 60.0
@@ -83,6 +83,21 @@ def sig_at(i, up_f, o, h, l, c, ema21, lb, tol):
   return None, None
 
 
+def add_row(logs, bal, e_day, side, entry_px, status, pts_val, q_size):
+  pnl_usd = pts_val * q_size
+  new_bal = bal + pnl_usd
+  logs.append({
+      "Date": e_day,
+      "Side": side,
+      "Entry": round(entry_px, 2),
+      "Status": status,
+      "Pts": pts_val,
+      "PnL ($)": round(pnl_usd, 2),
+      "Balance ($)": round(new_bal, 2),
+  })
+  return new_bal
+
+
 def run_sim(df, lb, tol, max_sl_cnt, start_bal, q_size):
   h1 = df.set_index("dt").resample("1h").agg({"c": "last"}).dropna()
   h1["up"] = (h1["c"] > h1["c"].ewm(span=EMA_LEN, adjust=False).mean()).shift(1)
@@ -101,15 +116,64 @@ def run_sim(df, lb, tol, max_sl_cnt, start_bal, q_size):
         hit_tp1 = (h[i] >= tp1) if side == "BUY" else (l[i] <= tp1)
         hit_tp2 = (h[i] >= tp2) if side == "BUY" else (l[i] <= tp2)
         if hit_sl:
-          pts_val = -SL_PTS
-          pnl_usd = pts_val * q_size
-          bal += pnl_usd
-          logs.append({"Date": e_day, "Side": side, "Entry": round(entry_px, 2), "Status": "SL", "Pts": pts_val, "PnL ($)": round(pnl_usd, 2), "Balance ($)": round(bal, 2)})
+          bal = add_row(logs, bal, e_day, side, entry_px, "SL", -SL_PTS, q_size)
           if e_day == cur_d:
             sl_cnt += 1
           in_p = False
         elif hit_tp2:
           pts_val = 0.5 * TP1_PTS + 0.5 * TP2_PTS
-          pnl_usd = pts_val * q_size
-          bal += pnl_usd
-          logs.append({"}
+          bal = add_row(logs, bal, e_day, side, entry_px, "FULL_TP", pts_val, q_size)
+          if e_day == cur_d:
+            d_tp += pts_val
+          in_p = False
+        elif hit_tp1:
+          got_half = True
+          sl = entry_px
+      else:
+        hit_be = (l[i] <= sl) if side == "BUY" else (h[i] >= sl)
+        hit_tp2 = (h[i] >= tp2) if side == "BUY" else (l[i] <= tp2)
+        if hit_tp2:
+          pts_val = 0.5 * TP1_PTS + 0.5 * TP2_PTS
+          bal = add_row(logs, bal, e_day, side, entry_px, "FULL_TP", pts_val, q_size)
+          if e_day == cur_d:
+            d_tp += pts_val
+          in_p = False
+        elif hit_be:
+          pts_val = 0.5 * TP1_PTS
+          bal = add_row(logs, bal, e_day, side, entry_px, "HALF_TP_BE", pts_val, q_size)
+          if e_day == cur_d:
+            d_tp += pts_val
+          in_p = False
+      continue
+    if sl_cnt >= max_sl_cnt or cnt >= MAX_TR or d_tp >= MAX_TP:
+      continue
+    up_f = h1_map.get(h1k[i])
+    if up_f is None:
+      continue
+    s_side, s_px = sig_at(i, up_f, o, h, l, c, ema21, lb, tol)
+    if s_side == "BUY":
+      in_p, side, entry_px, got_half = True, "BUY", s_px, False
+      sl, tp1, tp2 = s_px - SL_PTS, s_px + TP1_PTS, s_px + TP2_PTS
+      e_day, cnt = days[i], cnt + 1
+    elif s_side == "SELL":
+      in_p, side, entry_px, got_half = True, "SELL", s_px, False
+      sl, tp1, tp2 = s_px + SL_PTS, s_px - TP1_PTS, s_px - TP2_PTS
+      e_day, cnt = days[i], cnt + 1
+  return pd.DataFrame(logs), bal
+
+
+if run_btn:
+  df, src = load_eth(int(years))
+  st.caption(f"Source: {src} | Candles: {len(df)} | Daily Max SL: {max_sl_day}")
+  res_df, end_bal = run_sim(df, int(lookback), int(ema_tol), int(max_sl_day), cap_start, qty_eth)
+  if res_df.empty:
+    st.warning("0 trades malya.")
+    st.stop()
+  win_cnt = int((res_df["Status"] != "SL").sum())
+  c1, c2, c3, c4 = st.columns(4)
+  c1.metric("Total Trades", len(res_df))
+  c2.metric("Win Rate %", round(win_cnt / len(res_df) * 100, 1))
+  c3.metric("Net Points", round(float(res_df["Pts"].sum()), 1))
+  c4.metric("Final Balance ($)", round(end_bal, 2))
+  st.subheader("Recent Trade Log")
+  st.dataframe(res_df.tail(30), hide_index=True, use_container_width=True)
