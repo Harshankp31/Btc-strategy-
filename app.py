@@ -1,13 +1,20 @@
-import io, zipfile
+import io
+import zipfile
 from datetime import datetime, timezone
-import pandas as pd, requests, streamlit as st
+import pandas as pd
+import requests
+import streamlit as st
 
-st.set_page_config(page_title="ETH 21 EMA 1:3 RR", layout="wide")
-st.title("ETH 21 EMA — SL 20 / TP 60 (BUY vs SELL)")
+st.set_page_config(page_title="ETH 21 EMA", layout="wide")
+st.title("ETH 21 EMA — SL 20 / TP 60")
 
-EMA_LEN, PAIR = 21, "ETHUSDT"
-SL_PTS, TG_PTS = 20.0, 60.0
-MAX_SL, MAX_TP, MAX_TR = 60.0, 120.0, 3
+EMA_LEN = 21
+PAIR = "ETHUSDT"
+SL_PTS = 20.0
+TG_PTS = 60.0
+MAX_SL = 60.0
+MAX_TP = 120.0
+MAX_TR = 3
 
 years = st.selectbox("Years", [1, 2, 3, 5], index=0)
 lookback = st.slider("Lookback", 1, 4, 3)
@@ -28,66 +35,41 @@ def api_klines(days_back=365):
   end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
   start_ms = end_ms - days_back * 86400 * 1000
   rows, cur = [], start_ms
+  u = "https://api.binance.com/api/v3/klines"
   while cur < end_ms:
-    r = requests.get("https://api.binance.com/api/v3/klines", params={"symbol": PAIR, "interval": "15m", "startTime": cur, "limit": 1000}, timeout=15)
+    p = {"symbol": PAIR, "interval": "15m", "startTime": cur, "limit": 1000}
+    r = requests.get(u, params=p, timeout=15)
     if r.status_code != 200:
       break
     data = r.json()
     if not data:
       break
-    rows.extend([[x[0], x[1], x[2], x[3], x[4]] for x in data])
+    for x in data:
+      rows.append([x[0], x[1], x[2], x[3], x[4]])
     last_t = int(data[-1][0])
     if last_t <= cur or len(data) < 1000:
       break
     cur = last_t + 1
-  return pd.DataFrame(rows, columns=["t", "o", "h", "l", "c"]) if rows else pd.DataFrame()
+  cols = ["t", "o", "h", "l", "c"]
+  return pd.DataFrame(rows, columns=cols) if rows else pd.DataFrame()
 
 
 @st.cache_data(show_spinner=False)
 def load_eth(n_yrs):
   dfs = []
+  cols = ["t", "o", "h", "l", "c"]
   for ym in months_list(n_yrs):
-    url = f"https://data.binance.vision/data/spot/monthly/klines/{PAIR}/15m/{PAIR}-15m-{ym}.zip"
+    url = (
+        f"https://data.binance.vision/data/spot/monthly/klines/"
+        f"{PAIR}/15m/{PAIR}-15m-{ym}.zip"
+    )
     try:
       r = requests.get(url, timeout=15)
       if r.status_code == 200:
         with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
           with zf.open(zf.namelist()[0]) as f:
-            dfs.append(pd.read_csv(f, header=None, usecols=[0, 1, 2, 3, 4], names=["t", "o", "h", "l", "c"]))
+            d = pd.read_csv(f, header=None, usecols=[0, 1, 2, 3, 4], names=cols)
+            dfs.append(d)
     except Exception:
       pass
-  if not dfs:
-    ap = api_klines(min(n_yrs * 365, 365))
-    if not ap.empty:
-      dfs.append(ap)
-  if not dfs:
-    return pd.DataFrame()
-  df = pd.concat(dfs, ignore_index=True)
-  df["ts"] = pd.to_numeric(df["t"], errors="coerce").apply(lambda x: x // 1_000_000 if pd.notna(x) and x > 1e14 else (x // 1_000 if pd.notna(x) else 0))
-  df = df[df["ts"] > 0].drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
-  for k in ["o", "h", "l", "c"]:
-    df[k] = pd.to_numeric(df[k], errors="coerce")
-  df = df.dropna(subset=["o", "h", "l", "c"]).reset_index(drop=True)
-  df["dt"] = pd.to_datetime(df["ts"], unit="s")
-  df["ema21"] = df["c"].ewm(span=EMA_LEN, adjust=False).mean()
-  return df
-
-
-def sig_at(i, up_f, o, h, l, c, ema21, lb):
-  for k in range(1, lb + 1):
-    idx = i - k
-    if idx < EMA_LEN + 2:
-      break
-    near = abs(h[idx] - ema21[idx]) <= SL_PTS or abs(l[idx] - ema21[idx]) <= SL_PTS
-    if up_f and near and c[idx] < o[idx] and h[i] > h[idx]:
-      return "BUY", float(h[idx])
-    if (not up_f) and near and c[idx] > o[idx] and l[i] < l[idx]:
-      return "SELL", float(l[idx])
-  return None, None
-
-
-def stats_row(d_all, s_name):
-  sub = d_all[d_all["Side"] == s_name]
-  n = len(sub)
-  tp_n = int((sub["Out"] == "TP").sum())
-  sl_n = int((sub["Out"] == "SL
+  if not
