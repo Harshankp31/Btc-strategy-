@@ -11,6 +11,7 @@ MAX_SL, MAX_TP, MAX_TR = 60.0, 120.0, 3
 
 years = st.selectbox("Years", [1, 2, 3, 5], index=0)
 lookback = st.slider("Lookback", 1, 4, 3)
+run_btn = st.button("Run ETH 21 EMA Backtest", type="primary")
 
 
 def months_list(n_yrs):
@@ -109,4 +110,12 @@ def run_sim(df, lb):
   o, h, l, c, ema21 = df["o"].tolist(), df["h"].tolist(), df["l"].tolist(), df["c"].tolist(), df["ema21"].tolist()
   days, h1k = df["dt"].dt.strftime("%Y-%m-%d").tolist(), df["dt"].dt.floor("h").tolist()
   trades, in_p, side, sl, tg, e_day = [], False, "", 0.0, 0.0, ""
-  cur_d, cnt, d_sl, d_tp = "", 0,
+  cur_d, cnt, d_sl, d_tp = "", 0, 0.0, 0.0
+  for i in range(30, len(df)):
+    if days[i] != cur_d:
+      cur_d, cnt, d_sl, d_tp = days[i], 0, 0.0, 0.0
+    if in_p:
+      hit_sl = (l[i] <= sl) if side == "BUY" else (h[i] >= sl)
+      hit_tp = (h[i] >= tg) if side == "BUY" else (l[i] <= tg)
+      if hit_sl:
+        trades.append({"Date": e_day, "Side": side, "Out": "SL", "Pts": -SL_PTS})
