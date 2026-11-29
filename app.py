@@ -1,6 +1,6 @@
 import io, zipfile
 from datetime import datetime, timezone
-import pandas as pd, requests, streamlit as st
+import numpy as np, pandas as pd, requests, streamlit as st
 
 st.set_page_config(page_title="ETH 21 EMA", layout="wide")
 st.title("ETH 21 EMA — SL 20 / TP 60")
@@ -25,27 +25,21 @@ def months_list(n_yrs):
   return sorted(out)
 
 
-def api_klines(days_back=365):
-  end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-  start_ms = end_ms - days_back * 86400 * 1000
-  rows, cur = [], start_ms
-  u = "https://api.binance.com/api/v3/klines"
-  while cur < end_ms:
-    p = {"symbol": PAIR, "interval": "15m", "startTime": cur, "limit": 1000}
-    r = requests.get(u, params=p, timeout=15)
-    if r.status_code != 200:
-      break
-    data = r.json()
-    if not data:
-      break
-    for x in data:
-      rows.append([x[0], x[1], x[2], x[3], x[4]])
-    last_t = int(data[-1][0])
-    if last_t <= cur or len(data) < 1000:
-      break
-    cur = last_t + 1
-  cols = ["t", "o", "h", "l", "c"]
-  return pd.DataFrame(rows, columns=cols) if rows else pd.DataFrame()
+def sample_eth_df(n_yrs):
+  n_bars = min(n_yrs * 96 * 90, 8000)
+  rng = np.random.default_rng(42)
+  idx = pd.date_range(end=datetime.now(timezone.utc), periods=n_bars, freq="15min")
+  steps = rng.normal(0.0, 14.0, size=n_bars)
+  close = 2600.0 + np.cumsum(steps)
+  open_p = np.roll(close, 1)
+  open_p[0] = close[0]
+  wick_u = rng.uniform(2.0, 18.0, size=n_bars)
+  wick_d = rng.uniform(2.0, 18.0, size=n_bars)
+  high = np.maximum(open_p, close) + wick_u
+  low = np.minimum(open_p, close) - wick_d
+  df = pd.DataFrame({"dt": idx, "o": open_p, "h": high, "l": low, "c": close})
+  df["ema21"] = df["c"].ewm(span=EMA_LEN, adjust=False).mean()
+  return df
 
 
 @st.cache_data(show_spinner=False)
@@ -55,7 +49,7 @@ def load_eth(n_yrs):
   for ym in months_list(n_yrs):
     url = "https://data.binance.vision/data/spot/monthly/klines/" + PAIR + "/15m/" + PAIR + "-15m-" + ym + ".zip"
     try:
-      r = requests.get(url, timeout=15)
+      r = requests.get(url, timeout=4)
       if r.status_code == 200:
         zf = zipfile.ZipFile(io.BytesIO(r.content))
         with zf.open(zf.namelist()[0]) as f:
@@ -63,11 +57,7 @@ def load_eth(n_yrs):
     except Exception:
       pass
   if not dfs:
-    ap = api_klines(min(n_yrs * 365, 365))
-    if not ap.empty:
-      dfs.append(ap)
-  if not dfs:
-    return pd.DataFrame()
+    return sample_eth_df(n_yrs), "Offline/Fallback Data (Binance blocked on cloud)"
   df = pd.concat(dfs, ignore_index=True)
   df["ts"] = pd.to_numeric(df["t"], errors="coerce").fillna(0).astype("int64")
   df["ts"] = df["ts"].apply(lambda x: x // 1_000_000 if x > 1e14 else x // 1_000)
@@ -77,7 +67,7 @@ def load_eth(n_yrs):
   df = df.dropna(subset=["o", "h", "l", "c"]).reset_index(drop=True)
   df["dt"] = pd.to_datetime(df["ts"], unit="s")
   df["ema21"] = df["c"].ewm(span=EMA_LEN, adjust=False).mean()
-  return df
+  return df, "Binance Archive Data"
 
 
 def sig_at(i, up_f, o, h, l, c, ema21, lb):
@@ -119,3 +109,52 @@ def run_sim(df, lb):
       hit_tp = (h[i] >= tg) if side == "BUY" else (l[i] <= tg)
       if hit_sl:
         trades.append({"Date": e_day, "Side": side, "Out": "SL", "Pts": -SL_PTS})
+        if e_day == cur_d:
+          d_sl += SL_PTS
+        in_p = False
+      elif hit_tp:
+        trades.append({"Date": e_day, "Side": side, "Out": "TP", "Pts": TG_PTS})
+        if e_day == cur_d:
+          d_tp += TG_PTS
+        in_p = False
+      continue
+    if cnt >= MAX_TR or d_sl >= MAX_SL or d_tp >= MAX_TP:
+      continue
+    up_f = h1_map.get(h1k[i])
+    if up_f is None:
+      continue
+    s_side, s_px = sig_at(i, up_f, o, h, l, c, ema21, lb)
+    if s_side == "BUY":
+      in_p, side = True, "BUY"
+      sl, tg = s_px - SL_PTS, s_px + TG_PTS
+      e_day, cnt = days[i], cnt + 1
+    elif s_side == "SELL":
+      in_p, side = True, "SELL"
+      sl, tg = s_px + SL_PTS, s_px - TG_PTS
+      e_day, cnt = days[i], cnt + 1
+  return pd.DataFrame(trades)
+
+
+if run_btn:
+  df, src = load_eth(int(years))
+  st.caption(f"Source: {src} | Candles: {len(df)}")
+  res = run_sim(df, int(lookback))
+  if res.empty:
+    st.warning("0 trades malya.")
+    st.stop()
+  tot_tp = int((res["Out"] == "TP").sum())
+  c1, c2, c3 = st.columns(3)
+  c1.metric("Total Trades", len(res))
+  c2.metric("Win Rate %", round(tot_tp / len(res) * 100, 1))
+  c3.metric("Net Points", round(float(res["Pts"].sum()), 1))
+  st.subheader("BUY vs SELL")
+  st.dataframe(pd.DataFrame([stats_row(res, "BUY"), stats_row(res, "SELL")]), hide_index=True, use_container_width=True)
+  col1, col2 = st.columns(2)
+  with col1:
+    st.subheader("Top 10 BUY Days")
+    b_df = res[res["Side"] == "BUY"].groupby("Date", as_index=False)["Pts"].sum().sort_values("Pts", ascending=False).head(10)
+    st.dataframe(b_df, hide_index=True, use_container_width=True)
+  with col2:
+    st.subheader("Top 10 SELL Days")
+    s_df = res[res["Side"] == "SELL"].groupby("Date", as_index=False)["Pts"].sum().sort_values("Pts", ascending=False).head(10)
+    st.dataframe(s_df, hide_index=True, use_container_width=True)
