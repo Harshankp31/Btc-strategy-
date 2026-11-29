@@ -5,15 +5,15 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="ETH 21 EMA BUY vs SELL", layout="wide")
-st.title("ETH Strategy (21 EMA) — BUY vs SELL")
+st.set_page_config(page_title="ETH 21 EMA 1:3 RR", layout="wide")
+st.title("ETH Strategy (21 EMA) — SL 20 / TP 60 (1:3 RR)")
 
 EMA_LEN = 21
 PAIR = "ETHUSDT"
 SL_PTS = 20.0
-TG_PTS = 40.0
+TG_PTS = 60.0
 MAX_SL = 60.0
-MAX_TP = 80.0
+MAX_TP = 120.0
 MAX_TR = 3
 
 years = st.selectbox("Years", [1, 2, 3, 5], index=3)
@@ -95,8 +95,8 @@ def side_stats(df_all, side_name):
   }
 
 
-if st.button("Run ETH 21 EMA Backtest", type="primary"):
-  with st.spinner("Loading ETH 15m data and running backtest..."):
+if st.button("Run SL 20 / TP 60 Backtest", type="primary"):
+  with st.spinner("Loading ETH 15m data and running 1:3 RR backtest..."):
     df = load_eth_data(int(years))
     h1 = df.set_index("dt").resample("1h").agg({"c": "last"}).dropna()
     h1["up"] = (
@@ -117,76 +117,3 @@ if st.button("Run ETH 21 EMA Backtest", type="primary"):
     side = ""
     sl = tg = 0.0
     e_day = ""
-    cur_d = ""
-    cnt = 0
-    d_sl = d_tp = 0.0
-
-    for i in range(30, len(df)):
-      if days[i] != cur_d:
-        cur_d, cnt, d_sl, d_tp = days[i], 0, 0.0, 0.0
-      if in_p:
-        hit_sl = (l[i] <= sl) if side == "BUY" else (h[i] >= sl)
-        hit_tp = (h[i] >= tg) if side == "BUY" else (l[i] <= tg)
-        if hit_sl:
-          trades.append({"Date": e_day, "Side": side, "Out": "SL", "Pts": -SL_PTS})
-          if e_day == cur_d:
-            d_sl += SL_PTS
-          in_p = False
-        elif hit_tp:
-          trades.append({"Date": e_day, "Side": side, "Out": "TP", "Pts": TG_PTS})
-          if e_day == cur_d:
-            d_tp += TG_PTS
-          in_p = False
-        continue
-
-      if cnt >= MAX_TR or d_sl >= MAX_SL or d_tp >= MAX_TP:
-        continue
-      up_f = h1_map.get(h1k[i])
-      if up_f is None:
-        continue
-
-      sig_side, sig_px = check_sig(
-          i, up_f, o, h, l, c, ema21, int(lookback), SL_PTS
-      )
-      if sig_side == "BUY":
-        in_p, side = True, "BUY"
-        sl, tg = sig_px - SL_PTS, sig_px + TG_PTS
-        e_day, cnt = days[i], cnt + 1
-      elif sig_side == "SELL":
-        in_p, side = True, "SELL"
-        sl, tg = sig_px + SL_PTS, sig_px - TG_PTS
-        e_day, cnt = days[i], cnt + 1
-
-  res = pd.DataFrame(trades)
-  if res.empty:
-    st.warning("No trades found.")
-  else:
-    tot_tp = int((res["Out"] == "TP").sum())
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Total ETH Trades", len(res))
-    c2.metric("Overall Win Rate %", round(tot_tp / len(res) * 100, 1))
-    c3.metric("Total Net Points", round(float(res["Pts"].sum()), 1))
-
-    st.subheader("ETH 21 EMA — BUY vs SELL")
-    comp = pd.DataFrame([side_stats(res, "BUY"), side_stats(res, "SELL")])
-    st.dataframe(comp, hide_index=True, use_container_width=True)
-
-    col1, col2 = st.columns(2)
-    with col1:
-      st.subheader("Top 10 BUY Days (ETH)")
-      b_day = (
-          res[res["Side"] == "BUY"]
-          .groupby("Date", as_index=False)["Pts"]
-          .sum()
-          .sort_values("Pts", ascending=False)
-      )
-      st.dataframe(b_day.head(10), hide_index=True, use_container_width=True)
-    with col2:
-      st.subheader("Top 10 SELL Days (ETH)")
-      s_day = (
-          res[res["Side"] == "SELL"]
-          .groupby("Date", as_index=False)["Pts"]
-          .sum()
-          .sort_values("Pts", ascending=False)
-      )
-      st.dataframe(s_day.head(10), hide_index=True, use_container_width=True)
