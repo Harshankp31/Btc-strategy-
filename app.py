@@ -6,7 +6,7 @@ import requests
 import streamlit as st
 
 st.set_page_config(page_title="ETH 21 EMA 1:3 RR", layout="wide")
-st.title("ETH Strategy (21 EMA) — SL 20 / TP 60 (1:3 RR)")
+st.title("ETH Strategy (21 EMA) — SL 20 / TP 60")
 
 EMA_LEN = 21
 PAIR = "ETHUSDT"
@@ -16,7 +16,7 @@ MAX_SL = 60.0
 MAX_TP = 120.0
 MAX_TR = 3
 
-years = st.selectbox("Years", [1, 2, 3, 5], index=3)
+years = st.selectbox("Years", [1, 2, 3, 5], index=0)
 lookback = st.slider("Lookback Candles", 1, 4, 3)
 
 
@@ -31,6 +31,38 @@ def get_months(n_yrs):
   return sorted(out)
 
 
+def fetch_api_klines(symbol, days_back=180):
+  end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+  start_ms = end_ms - days_back * 86400 * 1000
+  all_rows = []
+  cur = start_ms
+  while cur < end_ms:
+    url = "https://api.binance.com/api/v3/klines"
+    params = {
+        "symbol": symbol,
+        "interval": "15m",
+        "startTime": cur,
+        "limit": 1000,
+    }
+    r = requests.get(url, params=params, timeout=15)
+    if r.status_code != 200:
+      break
+    data = r.json()
+    if not data:
+      break
+    for row in data:
+      all_rows.append([row[0], row[1], row[2], row[3], row[4]])
+    last_t = int(data[-1][0])
+    if last_t <= cur:
+      break
+    cur = last_t + 1
+    if len(data) < 1000:
+      break
+  if not all_rows:
+    return pd.DataFrame(columns=["t", "o", "h", "l", "c"])
+  return pd.DataFrame(all_rows, columns=["t", "o", "h", "l", "c"])
+
+
 @st.cache_data(show_spinner=False)
 def load_eth_data(n_yrs):
   dfs = []
@@ -41,23 +73,33 @@ def load_eth_data(n_yrs):
       if r.status_code == 200:
         with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
           with zf.open(zf.namelist()[0]) as f:
-            dfs.append(
-                pd.read_csv(
-                    f,
-                    header=None,
-                    usecols=[0, 1, 2, 3, 4],
-                    names=["t", "o", "h", "l", "c"],
-                )
+            d = pd.read_csv(
+                f,
+                header=None,
+                usecols=[0, 1, 2, 3, 4],
+                names=["t", "o", "h", "l", "c"],
             )
+            if not d.empty:
+              dfs.append(d)
     except Exception:
       pass
+
+  if not dfs:
+    api_df = fetch_api_klines(PAIR, days_back=min(n_yrs * 365, 365))
+    if not api_df.empty:
+      dfs.append(api_df)
+
+  if not dfs:
+    return pd.DataFrame()
+
   df = pd.concat(dfs, ignore_index=True)
-  df["ts"] = pd.to_numeric(df["t"]).apply(
-      lambda x: x // 1_000_000 if x > 1e14 else x // 1_000
+  df["ts"] = pd.to_numeric(df["t"], errors="coerce").apply(
+      lambda x: x // 1_000_000 if pd.notna(x) and x > 1e14 else (x // 1_000 if pd.notna(x) else 0)
   )
-  df = df.drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
+  df = df[df["ts"] > 0].drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
   for col in ["o", "h", "l", "c"]:
-    df[col] = df[col].astype(float)
+    df[col] = pd.to_numeric(df[col], errors="coerce")
+  df = df.dropna(subset=["o", "h", "l", "c"]).reset_index(drop=True)
   df["dt"] = pd.to_datetime(df["ts"], unit="s")
   df["ema21"] = df["c"].ewm(span=EMA_LEN, adjust=False).mean()
   return df
@@ -95,9 +137,15 @@ def side_stats(df_all, side_name):
   }
 
 
-if st.button("Run SL 20 / TP 60 Backtest", type="primary"):
-  with st.spinner("Loading ETH 15m data and running 1:3 RR backtest..."):
+if st.button("Run ETH 21 EMA Backtest", type="primary"):
+  with st.spinner("Loading ETH data and running backtest..."):
     df = load_eth_data(int(years))
+    if df.empty or len(df) < 60:
+      st.error("Data load thayu nathi (0 candles). Network/API check karo.")
+      st.stop()
+
+    st.caption(f"Loaded 15m candles: {len(df)} | From: {df['dt'].iloc[0]} To: {df['dt'].iloc[-1]}")
+
     h1 = df.set_index("dt").resample("1h").agg({"c": "last"}).dropna()
     h1["up"] = (
         h1["c"] > h1["c"].ewm(span=EMA_LEN, adjust=False).mean()
@@ -112,8 +160,4 @@ if st.button("Run SL 20 / TP 60 Backtest", type="primary"):
     days = df["dt"].dt.strftime("%Y-%m-%d").tolist()
     h1k = df["dt"].dt.floor("h").tolist()
 
-    trades = []
-    in_p = False
-    side = ""
-    sl = tg = 0.0
-    e_day = ""
+    trades
