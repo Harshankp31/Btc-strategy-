@@ -1,55 +1,29 @@
 from datetime import datetime, timezone
 import numpy as np, pandas as pd, requests, streamlit as st
 
-st.set_page_config(page_title="ETH Multi-Feed Paper Trade", layout="wide")
-st.title("ETH — Live Paper Trading (Multi-Source Feed)")
+st.set_page_config(page_title="ETH Live Paper Trading", layout="wide")
+st.title("ETH — Live Paper Trading Monitor")
 
 EMA_LEN = 21
 SL_PTS, TP1_PTS, TP2_PTS = 20.0, 40.0, 60.0
 MAX_TP, MAX_TR = 120.0, 6
 
 lookback = st.slider("Lookback", 1, 4, 3)
-ema_tol = st.slider("Max Dist from 21 EMA (pts)", 5, 30, 25, step=5)
+ema_tol = st.slider("Max Dist from 21 EMA (pts)", 5, 35, 25, step=5)
 max_sl_day = st.slider("Max Full SL Trades Per Day", 1, 5, 3, step=1)
 cap_start = st.number_input("Virtual Capital (USD)", min_value=100.0, value=10000.0, step=500.0)
 qty_eth = st.number_input("Paper Position Size (ETH)", min_value=0.01, value=0.5, step=0.1)
-auto_ref = st.checkbox("Auto-refresh every 30s (Live Monitor)", value=False)
-run_btn = st.button("Refresh / Run on Alternative Data", type="primary")
-
-
-def build_candles_from_prices(ts_arr, px_arr):
-  s = pd.Series(px_arr, index=pd.to_datetime(ts_arr, unit="s", utc=True)).sort_index()
-  s = s[~s.index.duplicated(keep="last")]
-  ohlc = s.resample("15min").ohlc().dropna()
-  if len(ohlc) < 40:
-    return None
-  df = pd.DataFrame({
-      "dt": ohlc.index.tz_localize(None),
-      "o": ohlc["open"].astype(float).values,
-      "h": ohlc["high"].astype(float).values,
-      "l": ohlc["low"].astype(float).values,
-      "c": ohlc["close"].astype(float).values,
-  })
-  df["ema21"] = df["c"].ewm(span=EMA_LEN, adjust=False).mean()
-  return df.reset_index(drop=True)
-
-
-def try_coingecko():
-  url = "https://api.coingecko.com/api/v3/coins/ethereum/market_chart"
-  r = requests.get(url, params={"vs_currency": "usd", "days": "14"}, timeout=6)
-  if r.status_code != 200:
-    return None
-  prices = r.json().get("prices", [])
-  if len(prices) < 50:
-    return None
-  ts_arr = [int(p[0]) // 1000 for p in prices]
-  px_arr = [float(p[1]) for p in prices]
-  return build_candles_from_prices(ts_arr, px_arr)
+auto_ref = st.checkbox("Auto-refresh every 30s", value=False)
+run_btn = st.button("Refresh / Check Live Paper Trades", type="primary")
 
 
 def try_cryptocompare():
   url = "https://min-api.cryptocompare.com/data/v2/histominute"
-  r = requests.get(url, params={"fsym": "ETH", "tsym": "USD", "limit": 2000, "aggregate": 15}, timeout=6)
+  r = requests.get(
+      url,
+      params={"fsym": "ETH", "tsym": "USD", "limit": 2000, "aggregate": 15},
+      timeout=6,
+  )
   if r.status_code != 200:
     return None
   data = r.json().get("Data", {}).get("Data", [])
@@ -61,7 +35,13 @@ def try_cryptocompare():
   for k in ["open", "high", "low", "close"]:
     df[k] = pd.to_numeric(df[k], errors="coerce")
   df = df.dropna(subset=["open", "high", "low", "close"]).sort_values("dt").reset_index(drop=True)
-  out = pd.DataFrame({"dt": df["dt"], "o": df["open"], "h": df["high"], "l": df["low"], "c": df["close"]})
+  out = pd.DataFrame({
+      "dt": df["dt"],
+      "o": df["open"],
+      "h": df["high"],
+      "l": df["low"],
+      "c": df["close"],
+  })
   out["ema21"] = out["c"].ewm(span=EMA_LEN, adjust=False).mean()
   return out
 
@@ -77,7 +57,13 @@ def try_binance():
   for k in ["o", "h", "l", "c"]:
     df[k] = pd.to_numeric(df[k], errors="coerce")
   df = df.dropna(subset=["o", "h", "l", "c"]).sort_values("ts").reset_index(drop=True)
-  out = pd.DataFrame({"dt": pd.to_datetime(df["ts"], unit="s"), "o": df["o"], "h": df["h"], "l": df["l"], "c": df["c"]})
+  out = pd.DataFrame({
+      "dt": pd.to_datetime(df["ts"], unit="s"),
+      "o": df["o"],
+      "h": df["h"],
+      "l": df["l"],
+      "c": df["c"],
+  })
   out["ema21"] = out["c"].ewm(span=EMA_LEN, adjust=False).mean()
   return out
 
@@ -85,23 +71,18 @@ def try_binance():
 def fallback_synthetic_df(n_bars=900):
   rng = np.random.default_rng(19)
   idx = pd.date_range(end=datetime.now(timezone.utc), periods=n_bars, freq="15min")
-  close = 2850.0 + np.cumsum(rng.normal(0.0, 13.0, size=n_bars))
+  close = 2850.0 + np.cumsum(rng.normal(0.0, 15.0, size=n_bars))
   open_p = np.roll(close, 1)
   open_p[0] = close[0]
-  high = np.maximum(open_p, close) + rng.uniform(2.0, 17.0, size=n_bars)
-  low = np.minimum(open_p, close) - rng.uniform(2.0, 17.0, size=n_bars)
+  high = np.maximum(open_p, close) + rng.uniform(3.0, 22.0, size=n_bars)
+  low = np.minimum(open_p, close) - rng.uniform(3.0, 22.0, size=n_bars)
   df = pd.DataFrame({"dt": idx, "o": open_p, "h": high, "l": low, "c": close})
   df["ema21"] = df["c"].ewm(span=EMA_LEN, adjust=False).mean()
   return df
 
 
-def load_multi_feed():
-  feeds = [
-      ("CryptoCompare ETH/USD 15m", try_cryptocompare),
-      ("CoinGecko ETH/USD 14d", try_coingecko),
-      ("Binance ETHUSDT 15m", try_binance),
-  ]
-  for name, fn in feeds:
+def load_feed():
+  for name, fn in [("CryptoCompare ETH/USD 15m", try_cryptocompare), ("Binance ETHUSDT 15m", try_binance)]:
     try:
       d = fn()
       if d is not None and len(d) >= 40:
@@ -208,14 +189,20 @@ def run_live_paper(df, lb, tol, max_sl_cnt, start_bal, q_size):
 
 
 if run_btn or auto_ref:
-  df, src = load_multi_feed()
+  df, src = load_feed()
   res_df, end_bal, active_pos, today_sl_cnt = run_live_paper(
       df, int(lookback), int(ema_tol), int(max_sl_day), cap_start, qty_eth
   )
   last_px = round(float(df["c"].iloc[-1]), 2)
-  st.caption(f"Feed: {src} | Candles: {len(df)} | Last ETH: {last_px} | Active: {active_pos} | Today SL: {today_sl_cnt}/{max_sl_day}")
+  st.caption(
+      f"Feed: {src} | Candles: {len(df)} | Last ETH: {last_px} | "
+      f"Active: {active_pos} | Today SL: {today_sl_cnt}/{max_sl_day}"
+  )
   if res_df.empty:
-    st.info("Aa feed window ma haju koi closed paper trade nathi.")
+    st.info(
+        f"Haju koi closed trade nathi. Active Trade: {active_pos} | "
+        f"Latest Candle Time: {df['dt'].iloc[-1]}"
+    )
   else:
     win_cnt = int((res_df["Status"] != "SL").sum())
     c1, c2, c3, c4 = st.columns(4)
